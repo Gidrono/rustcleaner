@@ -38,9 +38,7 @@ impl Store {
         migrations::run(&self.conn)
     }
 
-    pub fn upsert_meta(&self, meta: &AssetMeta) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO assets (
+    const UPSERT_META_SQL: &'static str = "INSERT INTO assets (
                 id, created_at, is_favorite, is_hidden, is_screenshot, is_burst, is_live,
                 burst_id, latitude, longitude, pixel_width, pixel_height, byte_size,
                 is_locally_available, secondary_backup_label, tier_completed
@@ -59,7 +57,11 @@ impl Store {
                 pixel_height=excluded.pixel_height,
                 byte_size=excluded.byte_size,
                 is_locally_available=excluded.is_locally_available,
-                secondary_backup_label=excluded.secondary_backup_label",
+                secondary_backup_label=excluded.secondary_backup_label";
+
+    pub fn upsert_meta(&self, meta: &AssetMeta) -> Result<()> {
+        self.conn.execute(
+            Self::UPSERT_META_SQL,
             params![
                 meta.id.as_str(),
                 meta.created_at.timestamp(),
@@ -78,6 +80,43 @@ impl Store {
                 meta.secondary_backup_label,
             ],
         )?;
+        Ok(())
+    }
+
+    /// Bulk-index metadata in a single transaction (avoids per-row autocommit).
+    pub fn upsert_meta_batch(&self, metas: &[AssetMeta]) -> Result<()> {
+        if metas.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("begin upsert_meta_batch")?;
+        {
+            let mut stmt = tx
+                .prepare_cached(Self::UPSERT_META_SQL)
+                .context("prepare upsert_meta_batch")?;
+            for meta in metas {
+                stmt.execute(params![
+                    meta.id.as_str(),
+                    meta.created_at.timestamp(),
+                    meta.is_favorite as i32,
+                    meta.is_hidden as i32,
+                    meta.is_screenshot as i32,
+                    meta.is_burst as i32,
+                    meta.is_live as i32,
+                    meta.burst_id,
+                    meta.latitude,
+                    meta.longitude,
+                    meta.pixel_width,
+                    meta.pixel_height,
+                    meta.byte_size as i64,
+                    meta.is_locally_available as i32,
+                    meta.secondary_backup_label,
+                ])?;
+            }
+        }
+        tx.commit().context("commit upsert_meta_batch")?;
         Ok(())
     }
 
@@ -129,28 +168,95 @@ impl Store {
     }
 
     pub fn ids_below_tier(&self, tier: u8) -> Result<Vec<AssetId>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id FROM assets WHERE tier_completed < ?1 AND is_favorite=0 AND is_hidden=0
-             ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map(params![tier as i32], |r| {
-            Ok(AssetId::new(r.get::<_, String>(0)?))
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        self.ids_below_tier_limit(tier, None)
+    }
+
+    /// Pending work IDs below `tier`, optionally capped so scanners don't load the whole library.
+    pub fn ids_below_tier_limit(&self, tier: u8, limit: Option<u32>) -> Result<Vec<AssetId>> {
+        let map_id = |r: &rusqlite::Row<'_>| Ok(AssetId::new(r.get::<_, String>(0)?));
+        if let Some(lim) = limit {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM assets WHERE tier_completed < ?1 AND is_favorite=0 AND is_hidden=0
+                 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![tier as i32, lim as i64], map_id)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM assets WHERE tier_completed < ?1 AND is_favorite=0 AND is_hidden=0
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![tier as i32], map_id)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        }
     }
 
     pub fn ambiguous_junk_ids(&self, low: f32, high: f32) -> Result<Vec<AssetId>> {
-        // Candidates for VLM: junk score in ambiguous band, tier2 done, no VLM yet.
+        self.ambiguous_junk_ids_limit(low, high, None)
+    }
+
+    /// Candidates for VLM: junk score in ambiguous band, tier2 done, no VLM yet.
+    pub fn ambiguous_junk_ids_limit(
+        &self,
+        low: f32,
+        high: f32,
+        limit: Option<u32>,
+    ) -> Result<Vec<AssetId>> {
+        let map_id = |r: &rusqlite::Row<'_>| Ok(AssetId::new(r.get::<_, String>(0)?));
+        if let Some(lim) = limit {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM assets
+                 WHERE tier_completed = 2 AND junk >= ?1 AND junk <= ?2
+                   AND is_favorite=0 AND is_hidden=0
+                 ORDER BY ABS(junk - 0.5) ASC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![low, high, lim as i64], map_id)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM assets
+                 WHERE tier_completed = 2 AND junk >= ?1 AND junk <= ?2
+                   AND is_favorite=0 AND is_hidden=0
+                 ORDER BY ABS(junk - 0.5) ASC",
+            )?;
+            let rows = stmt.query_map(params![low, high], map_id)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        }
+    }
+
+    /// Recent analyzed records for reclustering (one query, no N+1).
+    pub fn recent_analyzed_records(&self, limit: u32) -> Result<Vec<AssetRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id FROM assets
-             WHERE tier_completed = 2 AND junk >= ?1 AND junk <= ?2
-               AND is_favorite=0 AND is_hidden=0
-             ORDER BY ABS(junk - 0.5) ASC",
+            "SELECT id, created_at, is_favorite, is_hidden, is_screenshot, is_burst, is_live,
+                    burst_id, latitude, longitude, pixel_width, pixel_height, byte_size,
+                    is_locally_available, secondary_backup_label,
+                    features_json, junk, miss, aesthetic, reasons_json,
+                    cluster_id, is_best_in_cluster, tier_completed, analyzed_at
+             FROM assets
+             WHERE tier_completed >= 1 AND is_favorite=0 AND is_hidden=0
+             ORDER BY created_at DESC
+             LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![low, high], |r| {
-            Ok(AssetId::new(r.get::<_, String>(0)?))
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let mut rows = stmt.query(params![limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_record(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Run `f` inside a single SQLite transaction (nested calls share this connection).
+    pub fn with_transaction<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Self) -> Result<T>,
+    {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("begin transaction")?;
+        let result = f(self)?;
+        tx.commit().context("commit transaction")?;
+        Ok(result)
     }
 
     pub fn build_review_queue(&self, junk_thresh: f32, miss_thresh: f32) -> Result<ReviewQueue> {
@@ -460,5 +566,44 @@ mod tests {
         let q = store.build_review_queue(0.5, 0.5).unwrap();
         assert_eq!(q.remaining(), 1);
         assert_eq!(q.peek().unwrap().asset_id.as_str(), "p1");
+    }
+
+    #[test]
+    fn upsert_meta_batch_handles_large_library() {
+        let store = Store::open_in_memory().unwrap();
+        let n = 30_000usize;
+        let metas: Vec<AssetMeta> = (0..n)
+            .map(|i| AssetMeta {
+                id: AssetId::new(format!("asset-{i}")),
+                created_at: Utc::now(),
+                is_favorite: false,
+                is_hidden: false,
+                is_screenshot: false,
+                is_burst: false,
+                is_live: false,
+                burst_id: None,
+                latitude: None,
+                longitude: None,
+                pixel_width: 100,
+                pixel_height: 100,
+                byte_size: 1_000,
+                is_locally_available: true,
+                secondary_backup_label: None,
+            })
+            .collect();
+        store.upsert_meta_batch(&metas).unwrap();
+        assert_eq!(store.asset_count().unwrap(), n as u64);
+
+        let pending = store.ids_below_tier_limit(1, Some(32)).unwrap();
+        assert_eq!(pending.len(), 32);
+
+        let ambiguous = store
+            .ambiguous_junk_ids_limit(0.35, 0.70, Some(16))
+            .unwrap();
+        assert!(ambiguous.is_empty());
+
+        let _q = store.build_review_queue(0.5, 0.5).unwrap();
+        let recent = store.recent_analyzed_records(100).unwrap();
+        assert!(recent.is_empty()); // tier_completed stays 0 from upsert_meta
     }
 }

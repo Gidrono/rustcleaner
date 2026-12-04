@@ -74,7 +74,7 @@ struct HomeView: View {
                 }
                 .padding()
             }
-            .navigationTitle("Imuhar: Free Up Space")
+            .navigationTitle("RustCleaner: Free Up Space")
             .overlay {
                 if model.isScanning {
                     ProgressView(model.scanProgress.isEmpty ? "Scanning…" : model.scanProgress)
@@ -94,8 +94,8 @@ struct HomeView: View {
             .font(.headline)
             Text(
                 model.photosAccessIsLimited
-                    ? "You’re on Limited Access. Choose the photos Imuhar can see (including new ones), then scan again."
-                    : "Imuhar needs access to your photo library to find cleanup candidates. Nothing leaves your iPhone."
+                    ? "You’re on Limited Access. Choose the photos RustCleaner can see (including new ones), then scan again."
+                    : "RustCleaner needs access to your photo library to find cleanup candidates. Nothing leaves your iPhone."
             )
             .font(.footnote)
             .foregroundStyle(.secondary)

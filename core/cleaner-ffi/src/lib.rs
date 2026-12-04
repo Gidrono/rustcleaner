@@ -2,7 +2,7 @@
 
 uniffi::setup_scaffolding!();
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use chrono::{TimeZone, Utc};
 use cleaner_core::cluster::{cluster_near_duplicates, ClusterConfig};
@@ -345,6 +345,13 @@ struct EngineInner {
     enabled_review_kinds: Vec<String>,
 }
 
+impl CleanerEngine {
+    /// Recover from a poisoned mutex so one panic can't take down later calls.
+    fn lock(&self) -> MutexGuard<'_, EngineInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 #[uniffi::export]
 impl CleanerEngine {
     #[uniffi::constructor]
@@ -363,22 +370,25 @@ impl CleanerEngine {
     /// Restrict the review queue to assets flagged with any of these reason labels.
     /// Pass an empty list to include every category.
     pub fn set_review_category_labels(&self, labels: Vec<String>) {
-        self.inner.lock().unwrap().enabled_review_kinds = labels;
+        self.lock().enabled_review_kinds = labels;
     }
 
     pub fn set_weights_toml(&self, toml: String) -> Result<(), CleanerError> {
         let w = FusionWeights::from_toml(&toml)
             .map_err(|e| CleanerError::Message { msg: e.to_string() })?;
-        self.inner.lock().unwrap().weights = w;
+        self.lock().weights = w;
         Ok(())
     }
 
     pub fn upsert_meta(&self, meta: FfiAssetMeta) -> Result<(), CleanerError> {
-        self.inner
-            .lock()
-            .unwrap()
-            .store
-            .upsert_meta(&meta_from_ffi(&meta))?;
+        self.lock().store.upsert_meta(&meta_from_ffi(&meta))?;
+        Ok(())
+    }
+
+    /// Bulk-index PhotoKit metadata in one SQLite transaction.
+    pub fn upsert_meta_batch(&self, metas: Vec<FfiAssetMeta>) -> Result<(), CleanerError> {
+        let converted: Vec<_> = metas.iter().map(meta_from_ffi).collect();
+        self.lock().store.upsert_meta_batch(&converted)?;
         Ok(())
     }
 
@@ -471,7 +481,7 @@ impl CleanerEngine {
             analyzed_at: Some(Utc::now()),
         };
         // Preserve proper reason kinds by re-fusing with store path using fusion module directly
-        let eng = self.inner.lock().unwrap();
+        let eng = self.lock();
         let proper = fuse_scores(&record.meta, &record.features, &eng.weights);
         let record = AssetRecord {
             scores: proper.scores.clone(),
@@ -491,11 +501,11 @@ impl CleanerEngine {
     }
 
     pub fn asset_count(&self) -> Result<u64, CleanerError> {
-        Ok(self.inner.lock().unwrap().store.asset_count()?)
+        Ok(self.lock().store.asset_count()?)
     }
 
     pub fn rebuild_review_queue(&self) -> Result<u32, CleanerError> {
-        let mut eng = self.inner.lock().unwrap();
+        let mut eng = self.lock();
         let mut q = eng.store.build_review_queue(
             eng.weights.junk_queue_threshold,
             eng.weights.miss_queue_threshold,
@@ -518,7 +528,7 @@ impl CleanerEngine {
     }
 
     pub fn peek_review(&self) -> Option<FfiReviewItem> {
-        let eng = self.inner.lock().unwrap();
+        let eng = self.lock();
         eng.queue.peek().map(|i| FfiReviewItem {
             asset_id: i.asset_id.as_str().to_string(),
             scores: FfiScores {
@@ -534,7 +544,7 @@ impl CleanerEngine {
     }
 
     pub fn decide(&self, decision: FfiDecision) -> Result<Option<String>, CleanerError> {
-        let mut eng = self.inner.lock().unwrap();
+        let mut eng = self.lock();
         let d = match decision {
             FfiDecision::Keep => Decision::Keep,
             FfiDecision::Toss => Decision::Toss,
@@ -557,9 +567,7 @@ impl CleanerEngine {
     }
 
     pub fn staged_toss_ids(&self) -> Vec<String> {
-        self.inner
-            .lock()
-            .unwrap()
+        self.lock()
             .queue
             .tossed
             .iter()
@@ -568,9 +576,7 @@ impl CleanerEngine {
     }
 
     pub fn take_tossed(&self) -> Vec<String> {
-        self.inner
-            .lock()
-            .unwrap()
+        self.lock()
             .queue
             .take_tossed()
             .into_iter()
@@ -579,16 +585,16 @@ impl CleanerEngine {
     }
 
     pub fn remaining_review(&self) -> u32 {
-        self.inner.lock().unwrap().queue.remaining() as u32
+        self.lock().queue.remaining() as u32
     }
 
     pub fn set_change_token(&self, token: String) -> Result<(), CleanerError> {
-        self.inner.lock().unwrap().store.set_change_token(&token)?;
+        self.lock().store.set_change_token(&token)?;
         Ok(())
     }
 
     pub fn get_change_token(&self) -> Result<Option<String>, CleanerError> {
-        Ok(self.inner.lock().unwrap().store.get_change_token()?)
+        Ok(self.lock().store.get_change_token()?)
     }
 
     pub fn observe_device(
@@ -608,7 +614,7 @@ impl CleanerEngine {
             FfiPower::Charging => PowerState::Charging,
             FfiPower::Full => PowerState::Full,
         };
-        let eng = self.inner.lock().unwrap();
+        let eng = self.lock();
         let state = eng.store.observe_and_checkpoint(thermal, power, ram_gb)?;
         Ok(snapshot(&state, power, ram_gb))
     }
@@ -623,11 +629,22 @@ impl CleanerEngine {
             FfiPower::Charging => PowerState::Charging,
             FfiPower::Full => PowerState::Full,
         };
-        let eng = self.inner.lock().unwrap();
+        let eng = self.lock();
         let state = eng.store.load_scheduler()?;
-        let t1 = eng.store.ids_below_tier(1)?;
-        let t2 = eng.store.ids_below_tier(2)?;
-        let t3 = eng.store.ambiguous_junk_ids(0.35, 0.70)?;
+        // Only fetch enough IDs for one batch — large libraries used to load all ~30k IDs thrice.
+        let limit = state.batch_size.max(1);
+        let t1 = eng.store.ids_below_tier_limit(1, Some(limit))?;
+        let t2 = if t1.is_empty() {
+            eng.store.ids_below_tier_limit(2, Some(limit))?
+        } else {
+            Vec::new()
+        };
+        let t3 = if t1.is_empty() && t2.is_empty() {
+            eng.store
+                .ambiguous_junk_ids_limit(0.35, 0.70, Some((limit / 4).max(1)))?
+        } else {
+            Vec::new()
+        };
         Ok(state
             .next_batch(&t1, &t2, &t3, power, ram_gb)
             .map(|b| FfiWorkBatch {
@@ -652,7 +669,7 @@ impl CleanerEngine {
         count: u64,
         cursor: Option<String>,
     ) -> Result<(), CleanerError> {
-        let eng = self.inner.lock().unwrap();
+        let eng = self.lock();
         let mut state = eng.store.load_scheduler()?;
         let t = match tier {
             FfiWorkTier::Pixel => WorkTier::Pixel,
@@ -666,50 +683,45 @@ impl CleanerEngine {
 
     /// Re-cluster recently analyzed assets and mark best-of-burst.
     pub fn recluster_recent(&self, limit: u32) -> Result<u32, CleanerError> {
-        let eng = self.inner.lock().unwrap();
-        // Load up to `limit` records with tier >= 1
-        let ids = eng.store.ids_below_tier(99)?; // all non-fav
-        let mut records = Vec::new();
-        for id in ids.into_iter().take(limit as usize) {
-            if let Some(r) = eng.store.get_record(&id)? {
-                if r.tier_completed >= 1 {
-                    records.push(r);
-                }
-            }
-        }
-        drop(eng);
+        let records = {
+            let eng = self.lock();
+            eng.store.recent_analyzed_records(limit)?
+        };
 
         let clusters = cluster_near_duplicates(&records, &ClusterConfig::default());
-        let eng = self.inner.lock().unwrap();
-        let mut updated = 0u32;
-        for c in clusters {
-            let owned: Vec<AssetRecord> = c
-                .member_ids
-                .iter()
-                .filter_map(|id| eng.store.get_record(id).ok().flatten())
-                .collect();
-            let refs: Vec<&AssetRecord> = owned.iter().collect();
-            if let Some(ranked) = rank_cluster(&c.id, &refs) {
-                eng.store
-                    .update_cluster(&c.id, &c.member_ids, &ranked.best_id)?;
-                for (id, reasons) in ranked.reasons_by_id {
-                    if let Some(mut rec) = eng.store.get_record(&id)? {
-                        rec.reasons = reasons;
-                        rec.scores.junk = rec.scores.junk.max(0.6);
-                        rec.cluster_id = Some(c.id.clone());
-                        rec.is_best_in_cluster = false;
-                        eng.store.save_analysis(&rec)?;
+        let eng = self.lock();
+        eng.store
+            .with_transaction(|store| {
+                let mut updated = 0u32;
+                for c in &clusters {
+                    let owned: Vec<AssetRecord> = c
+                        .member_ids
+                        .iter()
+                        .filter_map(|id| store.get_record(id).ok().flatten())
+                        .collect();
+                    let refs: Vec<&AssetRecord> = owned.iter().collect();
+                    if let Some(ranked) = rank_cluster(&c.id, &refs) {
+                        store.update_cluster(&c.id, &c.member_ids, &ranked.best_id)?;
+                        for (id, reasons) in ranked.reasons_by_id {
+                            if let Some(mut rec) = store.get_record(&id)? {
+                                rec.reasons = reasons;
+                                rec.scores.junk = rec.scores.junk.max(0.6);
+                                rec.cluster_id = Some(c.id.clone());
+                                rec.is_best_in_cluster = false;
+                                store.save_analysis(&rec)?;
+                            }
+                        }
+                        if let Some(mut best) = store.get_record(&ranked.best_id)? {
+                            best.cluster_id = Some(c.id.clone());
+                            best.is_best_in_cluster = true;
+                            store.save_analysis(&best)?;
+                        }
+                        updated += 1;
                     }
                 }
-                if let Some(mut best) = eng.store.get_record(&ranked.best_id)? {
-                    best.cluster_id = Some(c.id.clone());
-                    best.is_best_in_cluster = true;
-                    eng.store.save_analysis(&best)?;
-                }
-                updated += 1;
-            }
-        }
-        Ok(updated)
+                Ok(updated)
+            })
+            .map_err(CleanerError::from)
     }
 }
 

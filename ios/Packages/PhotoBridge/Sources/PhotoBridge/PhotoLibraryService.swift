@@ -89,7 +89,16 @@ public final class PhotoLibraryService: NSObject, PHPhotoLibraryChangeObserver, 
         public let isLocallyAvailable: Bool
     }
 
-    public func enumerateImageAssets(limit: Int? = nil) -> [AssetSnapshot] {
+    /// Cheap PhotoKit image count (no per-asset resource lookups).
+    public func imageAssetCount() -> Int {
+        let options = PHFetchOptions()
+        options.includeHiddenAssets = false
+        return PHAsset.fetchAssets(with: .image, options: options).count
+    }
+
+    /// - Parameter lightweight: skip `PHAssetResource` lookups (byte size + local availability).
+    ///   Use for bulk indexing; `snapshot(from:)` still fills exact values during analysis.
+    public func enumerateImageAssets(limit: Int? = nil, lightweight: Bool = false) -> [AssetSnapshot] {
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.includeHiddenAssets = false
@@ -100,9 +109,37 @@ public final class PhotoLibraryService: NSObject, PHPhotoLibraryChangeObserver, 
         var out: [AssetSnapshot] = []
         out.reserveCapacity(result.count)
         result.enumerateObjects { asset, _, _ in
-            out.append(Self.snapshot(from: asset))
+            if lightweight {
+                out.append(Self.lightweightSnapshot(from: asset))
+            } else {
+                out.append(Self.snapshot(from: asset))
+            }
         }
         return out
+    }
+
+    /// Metadata-only snapshot: no `PHAssetResource` round-trips (safe for 10k+ libraries).
+    public static func lightweightSnapshot(from asset: PHAsset) -> AssetSnapshot {
+        let loc = asset.location
+        let w = asset.pixelWidth
+        let h = asset.pixelHeight
+        return AssetSnapshot(
+            localIdentifier: asset.localIdentifier,
+            createdAt: asset.creationDate ?? Date.distantPast,
+            isFavorite: asset.isFavorite,
+            isHidden: asset.isHidden,
+            isScreenshot: asset.mediaSubtypes.contains(.photoScreenshot),
+            isBurst: asset.representsBurst || asset.burstIdentifier != nil,
+            isLive: asset.mediaSubtypes.contains(.photoLive),
+            burstIdentifier: asset.burstIdentifier,
+            latitude: loc?.coordinate.latitude,
+            longitude: loc?.coordinate.longitude,
+            pixelWidth: w,
+            pixelHeight: h,
+            // Rough HEIC-ish estimate; exact size is filled in during analyzeOne.
+            byteSize: Int64(w) * Int64(h) / 4,
+            isLocallyAvailable: true
+        )
     }
 
     public static func snapshot(from asset: PHAsset) -> AssetSnapshot {
@@ -365,18 +402,27 @@ public final class PhotoLibraryService: NSObject, PHPhotoLibraryChangeObserver, 
         for asset: PHAsset,
         maxPixel: Int = 256
     ) async -> (width: UInt32, height: UInt32, rgba: [UInt8])? {
-        if let data = await requestImageData(for: asset),
-           let image = UIImage(data: data),
-           let rgba = Self.rgbaPixels(from: image, maxPixel: maxPixel)
+        // Never decode full-resolution originals just for a 256px analysis thumb —
+        // large HEIC/ProRAW libraries jet-sam otherwise. Ask PhotoKit for a downscaled frame.
+        let size = CGSize(width: maxPixel, height: maxPixel)
+        if let image = await requestImage(
+            for: asset,
+            targetSize: size,
+            deliveryMode: .highQualityFormat,
+            resizeMode: .fast,
+            timeoutSeconds: 12,
+            finishOnFirstFrame: true
+        ),
+        let rgba = Self.rgbaPixels(from: image, maxPixel: maxPixel)
         {
             return rgba
         }
         guard let image = await requestImage(
             for: asset,
-            targetSize: CGSize(width: maxPixel, height: maxPixel),
+            targetSize: size,
             deliveryMode: .opportunistic,
             resizeMode: .fast,
-            timeoutSeconds: 12,
+            timeoutSeconds: 8,
             finishOnFirstFrame: true
         ),
         let rgba = Self.rgbaPixels(from: image, maxPixel: maxPixel)

@@ -624,6 +624,11 @@ public protocol CleanerEngineProtocol : AnyObject {
     
     func upsertMeta(meta: FfiAssetMeta) throws 
     
+    /**
+     * Bulk-index PhotoKit metadata in one SQLite transaction.
+     */
+    func upsertMetaBatch(metas: [FfiAssetMeta]) throws 
+    
 }
 
 /**
@@ -826,6 +831,16 @@ open func takeTossed() -> [String] {
 open func upsertMeta(meta: FfiAssetMeta)throws  {try rustCallWithError(FfiConverterTypeCleanerError.lift) {
     uniffi_cleaner_ffi_fn_method_cleanerengine_upsert_meta(self.uniffiClonePointer(),
         FfiConverterTypeFfiAssetMeta.lower(meta),$0
+    )
+}
+}
+    
+    /**
+     * Bulk-index PhotoKit metadata in one SQLite transaction.
+     */
+open func upsertMetaBatch(metas: [FfiAssetMeta])throws  {try rustCallWithError(FfiConverterTypeCleanerError.lift) {
+    uniffi_cleaner_ffi_fn_method_cleanerengine_upsert_meta_batch(self.uniffiClonePointer(),
+        FfiConverterSequenceTypeFfiAssetMeta.lower(metas),$0
     )
 }
 }
@@ -2806,6 +2821,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiAssetMeta: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiAssetMeta]
+
+    public static func write(_ value: [FfiAssetMeta], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiAssetMeta.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiAssetMeta] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiAssetMeta]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiAssetMeta.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiJunkSimilarity: FfiConverterRustBuffer {
     typealias SwiftType = [FfiJunkSimilarity]
 
@@ -2964,6 +3004,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cleaner_ffi_checksum_method_cleanerengine_upsert_meta() != 22707) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cleaner_ffi_checksum_method_cleanerengine_upsert_meta_batch() != 59308) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cleaner_ffi_checksum_constructor_cleanerengine_new() != 65253) {

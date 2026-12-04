@@ -351,6 +351,11 @@ RustBuffer uniffi_cleaner_ffi_fn_method_cleanerengine_take_tossed(void*_Nonnull 
 void uniffi_cleaner_ffi_fn_method_cleanerengine_upsert_meta(void*_Nonnull ptr, RustBuffer meta, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CLEANER_FFI_FN_METHOD_CLEANERENGINE_UPSERT_META_BATCH
+#define UNIFFI_FFIDEF_UNIFFI_CLEANER_FFI_FN_METHOD_CLEANERENGINE_UPSERT_META_BATCH
+void uniffi_cleaner_ffi_fn_method_cleanerengine_upsert_meta_batch(void*_Nonnull ptr, RustBuffer metas, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CLEANER_FFI_FN_FUNC_ANALYZE_THUMBNAIL
 #define UNIFFI_FFIDEF_UNIFFI_CLEANER_FFI_FN_FUNC_ANALYZE_THUMBNAIL
 RustBuffer uniffi_cleaner_ffi_fn_func_analyze_thumbnail(uint32_t width, uint32_t height, RustBuffer rgba, RustCallStatus *_Nonnull out_status
@@ -764,6 +769,12 @@ uint16_t uniffi_cleaner_ffi_checksum_method_cleanerengine_take_tossed(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CLEANER_FFI_CHECKSUM_METHOD_CLEANERENGINE_UPSERT_META
 #define UNIFFI_FFIDEF_UNIFFI_CLEANER_FFI_CHECKSUM_METHOD_CLEANERENGINE_UPSERT_META
 uint16_t uniffi_cleaner_ffi_checksum_method_cleanerengine_upsert_meta(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CLEANER_FFI_CHECKSUM_METHOD_CLEANERENGINE_UPSERT_META_BATCH
+#define UNIFFI_FFIDEF_UNIFFI_CLEANER_FFI_CHECKSUM_METHOD_CLEANERENGINE_UPSERT_META_BATCH
+uint16_t uniffi_cleaner_ffi_checksum_method_cleanerengine_upsert_meta_batch(void
     
 );
 #endif

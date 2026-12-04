@@ -3,6 +3,7 @@ import BackgroundTasks
 import Combine
 import Foundation
 import PhotoBridge
+import Photos
 import SwiftUI
 import UIKit
 import VLM
@@ -73,10 +74,14 @@ final class AppModel: ObservableObject {
     /// Shared bootstrap ingest so Start scan never races an empty DB.
     private var ingestTask: Task<Void, Never>?
     private var cardLoadGeneration: UInt64 = 0
+    /// PhotoKit image count from the last successful ingest this session.
+    private var lastIngestCount: Int?
     private var hasUserStartedScan: Bool {
         get { UserDefaults.standard.bool(forKey: Self.hasScannedKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.hasScannedKey) }
     }
+
+    private static let ingestChunkSize = 2_000
 
     struct ReasonChip: Identifiable, Hashable {
         var id: String { "\(kind)|\(detail)" }
@@ -216,7 +221,7 @@ final class AppModel: ObservableObject {
         case .denied, .restricted:
             showOnboarding = true
             openSystemPhotoSettings()
-            lastError = "Photo access is off. Enable Imuhar in Settings → Privacy → Photos, then return here."
+            lastError = "Photo access is off. Enable RustCleaner in Settings → Privacy → Photos, then return here."
         default:
             showOnboarding = true
             lastError = "Photo access is required to scan your library."
@@ -268,7 +273,12 @@ final class AppModel: ObservableObject {
         }
         let status = photos.authorizationStatus
         guard status == .authorized || status == .limited else { return }
-        // Always re-index: users delete/take photos between launches.
+        // Skip a second full re-index when Start scan follows a fresh bootstrap ingest
+        // and the library size hasn't changed (avoids main-thread watchdog on 20k+ libraries).
+        let liveCount = photos.imageAssetCount()
+        if let lastIngestCount, lastIngestCount == liveCount, assetCount > 0 {
+            return
+        }
         await ingestLibrary(limit: nil, pruneMissing: true)
     }
 
@@ -301,17 +311,64 @@ final class AppModel: ObservableObject {
     }
 
     /// Index PhotoKit metadata only — does not run analysis. Analysis starts when the user taps Start scan.
+    /// Enumeration + SQLite upserts run off the main actor in chunks so large libraries don't trip the watchdog.
     func ingestLibrary(limit: Int?, pruneMissing: Bool = false) async {
-        let snapshots = photos.enumerateImageAssets(limit: limit)
-        let liveIds = Set(snapshots.map(\.localIdentifier))
-        for snap in snapshots {
-            try? engine?.upsertMeta(meta: ffiMeta(from: snap))
+        ensureEngine()
+        guard let engine else { return }
+
+        let secondaryLabel = secondaryBackupLabel
+        let photos = self.photos
+        let showProgress = isScanning
+        if showProgress, scanProgress.isEmpty {
+            scanProgress = "Indexing photos…"
         }
+
+        let result: (count: Int, liveIds: Set<String>) = await Task.detached(priority: .utility) {
+            let snapshots = photos.enumerateImageAssets(limit: limit, lightweight: true)
+            let total = snapshots.count
+            let liveIds = Set(snapshots.map(\.localIdentifier))
+            var offset = 0
+            while offset < total {
+                let end = min(offset + Self.ingestChunkSize, total)
+                let chunk = snapshots[offset..<end].map { snap -> FfiAssetMeta in
+                    FfiAssetMeta(
+                        id: snap.localIdentifier,
+                        createdAtUnix: Int64(snap.createdAt.timeIntervalSince1970),
+                        isFavorite: snap.isFavorite,
+                        isHidden: snap.isHidden,
+                        isScreenshot: snap.isScreenshot,
+                        isBurst: snap.isBurst,
+                        isLive: snap.isLive,
+                        burstId: snap.burstIdentifier,
+                        latitude: snap.latitude,
+                        longitude: snap.longitude,
+                        pixelWidth: UInt32(snap.pixelWidth),
+                        pixelHeight: UInt32(snap.pixelHeight),
+                        byteSize: UInt64(max(0, snap.byteSize)),
+                        isLocallyAvailable: snap.isLocallyAvailable,
+                        secondaryBackupLabel: secondaryLabel
+                    )
+                }
+                try? engine.upsertMetaBatch(metas: Array(chunk))
+                offset = end
+                let done = offset
+                await MainActor.run {
+                    // Publish progress without blocking the worker.
+                    AppModel.shared?.assetCount = UInt64(total)
+                    if showProgress, total > Self.ingestChunkSize {
+                        AppModel.shared?.scanProgress =
+                            "Indexing \(done.formatted()) / \(total.formatted())…"
+                    }
+                }
+            }
+            return (total, liveIds)
+        }.value
+
+        lastIngestCount = result.count
+        assetCount = UInt64(result.count)
         if pruneMissing {
-            await pruneUnreachablePendingAssets(liveIds: liveIds)
+            await pruneUnreachablePendingAssets(liveIds: result.liveIds)
         }
-        // Show how many photos PhotoKit currently exposes (not stale SQLite rows).
-        assetCount = UInt64(liveIds.count)
         rebuildQueue()
     }
 
@@ -565,6 +622,15 @@ final class AppModel: ObservableObject {
             return .missingAsset
         }
 
+        // Sync sections inside analyzeOneBody use autoreleasepool to drain UIImage/CGImage buffers.
+        return await analyzeOneBody(asset: asset, tier: tier, engine: engine)
+    }
+
+    private func analyzeOneBody(
+        asset: PHAsset,
+        tier: FfiWorkTier,
+        engine: CleanerEngine
+    ) async -> AnalyzeOutcome {
         guard let rgba = await photos.requestRGBAThumbnail(for: asset, maxPixel: 256) else {
             return .imageUnavailable
         }
@@ -580,9 +646,9 @@ final class AppModel: ObservableObject {
         var vlm: FfiVlmResult?
         var completed: UInt8 = 1
 
-        let rgbaData = Data(rgba.rgba)
-        if let signals = try? analyzeThumbnail(width: rgba.width, height: rgba.height, rgba: rgbaData) {
-            pixel = signals
+        pixel = autoreleasepool {
+            let rgbaData = Data(rgba.rgba)
+            return try? analyzeThumbnail(width: rgba.width, height: rgba.height, rgba: rgbaData)
         }
 
         if tier == .visionMl || tier == .vlm {
@@ -617,8 +683,9 @@ final class AppModel: ObservableObject {
                         croppedSubject: c.croppedSubject
                     )
                 }
-                if let e = try? EmbeddingAnalyzer.shared.analyze(cgImage: cg) {
-                    embedding = FfiEmbeddingFeatures(
+                embedding = autoreleasepool {
+                    guard let e = try? EmbeddingAnalyzer.shared.analyze(cgImage: cg) else { return nil }
+                    return FfiEmbeddingFeatures(
                         embedding: e.embedding,
                         aestheticRaw: e.aestheticRaw,
                         junkSimilarities: e.junkSimilarities.map {
